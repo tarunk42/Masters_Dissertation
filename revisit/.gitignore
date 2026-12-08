@@ -1,0 +1,11 @@
+# Run outputs, checkpoints and tracking folders stay local.
+runs/
+wandb/
+*.pt
+*.pth
+*.ckpt
+
+# The root .gitignore excludes results/ and figures/ everywhere;
+# re-allow the curated final ones in this folder.
+!results/
+!figures/
