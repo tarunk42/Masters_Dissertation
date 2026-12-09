@@ -12,6 +12,7 @@ import json
 import os
 import platform
 import time
+import uuid
 
 import numpy as np
 import torch
@@ -50,7 +51,7 @@ def setup_wandb(a, cfg):
         return None
     import wandb
     id_file = os.path.join(a.out, "wandb_id.txt")
-    run_id = open(id_file).read().strip() if os.path.exists(id_file) else wandb.util.generate_id()
+    run_id = open(id_file).read().strip() if os.path.exists(id_file) else uuid.uuid4().hex[:8]
     open(id_file, "w").write(run_id)
     return wandb.init(project=a.project, group=a.group, name=f"{a.model}-s{a.seed}",
                       id=run_id, resume="allow", config=cfg, job_type="bench" if a.bench else "train")
