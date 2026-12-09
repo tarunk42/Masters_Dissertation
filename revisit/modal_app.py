@@ -124,8 +124,10 @@ def bench_gen(gpus: str = "L4,A10,L40S,A100-40GB,H100", models: str = "dcgan,cga
 @app.function(gpu="A10", timeout=24 * 3600, volumes={"/vol": vol}, secrets=SECRETS)
 def train_gen_one(model: str, seed: int, epochs: int, group: str, extra: list):
     out = f"/vol/{group}/{model}_s{seed}"
-    if os.path.exists(f"{out}/done.json"):
-        return {"model": model, "seed": seed, "rc": 0, "skipped": True}
+    done = f"{out}/done.json"
+    if os.path.exists(done) and json.load(open(done)).get("epochs", 0) >= epochs:
+        return {"model": model, "seed": seed, "rc": 0, "skipped": True}  # already trained this far
+    # otherwise the trainer resumes from last.pt and continues to `epochs`
     os.makedirs(out, exist_ok=True)
     t0 = time.time()
     log = open(f"{out}/stdout.log", "a")
