@@ -43,6 +43,8 @@ def parse():
     p.add_argument("--project", default="topochip-revisit")
     p.add_argument("--group", default="E4-baseline128")
     p.add_argument("--bench", type=int, default=0, help="time N epochs + 1 eval, then stop")
+    p.add_argument("--n-heldout", type=int, default=2000, help="samples at held-out (test) conditions")
+    p.add_argument("--eval-only", default=None, help="gen_ep*.pt checkpoint: evaluate it once, write evals_reeval.csv, exit")
     return p.parse_args()
 
 
@@ -156,10 +158,15 @@ def main():
         nonlocal suite
         if suite is None:
             t = time.time()
-            ref = tr
-            real = torch.cat([batch(ref[i:i + 256], phase=0) for i in range(0, len(ref), 256)])
-            suite = Suite(real, Z[ref], dev, a.n_eval, a.regressor, mu, sd)
-            print(f"[eval] reference ready ({time.time() - t:.0f}s)", flush=True)
+            te = P.index("test")
+            render = lambda ids, ph: torch.cat([batch(ids[i:i + 256], phase=ph) for i in range(0, len(ids), 256)])
+            g_ref = torch.Generator().manual_seed(999)
+            rd = torch.randint(len(tr), (a.n_eval,), generator=g_ref).to(dev)
+            rand_x = torch.cat([P.render(tr[rd[i:i + 256]], generator=g_ref) * 2 - 1 for i in range(0, len(rd), 256)])
+            suite = Suite(render(tr, 0), Z[tr], render(te, 0), Z[te], P.cls[tr], rand_x, rd, dev, a.n_eval,
+                          a.regressor, mu, sd, a.n_heldout)
+            json.dump(suite.reference, open(os.path.join(a.out, "reference.json"), "w"), indent=1)
+            print(f"[eval] reference ready ({time.time() - t:.0f}s): " + json.dumps({k: round(v, 3) for k, v in suite.reference.items()}), flush=True)
         if ema is not None:
             refresh_bn(ema.model, lambda m: m(torch.randn(a.bs, NZ, device=dev), Z[tr[torch.randint(N, (a.bs,))]]))
         out = {"epoch": ep}
@@ -169,7 +176,7 @@ def main():
             m = suite(lambda y, u=use_ema: sample(y, use_ema=u), cond)
             m["eval_sec"] = time.time() - t
             out.update({f"{name}/{k}": v for k, v in m.items()})
-        append_csv(os.path.join(a.out, "evals.csv"), out)
+        append_csv(os.path.join(a.out, "evals_reeval.csv" if a.eval_only else "evals.csv"), out)
         grid = to_grid(sample(y_fixed, z_fixed))
         from PIL import Image
         Image.fromarray(grid).save(os.path.join(a.out, f"samples_ep{ep:04d}.png"))
@@ -194,6 +201,13 @@ def main():
         keep = {k: v.state_dict() for k, v in nets.items() if k != "D"}
         torch.save({"epoch": ep, "nets": keep, "cond_mean": mu.cpu(), "cond_sd": sd.cpu()},
                    os.path.join(a.out, f"gen_ep{ep:04d}.pt"))
+
+    if a.eval_only:
+        ck = torch.load(a.eval_only, map_location=dev, weights_only=False)
+        for k, v in ck["nets"].items():
+            nets[k].load_state_dict(v)
+        evaluate(ck["epoch"])
+        return
 
     last = start + a.bench - 1 if a.bench else a.epochs
     secs = []
