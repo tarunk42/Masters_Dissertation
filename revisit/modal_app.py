@@ -30,13 +30,17 @@ if modal.is_local():
     REGRESSOR = str(HERE.parents[1] / "results" / "E3_regressor")
 else:
     DATA, REGRESSOR = "/data/topochip_cells.npz", "/regressor"
-SECRETS = [modal.Secret.from_name(os.environ["TOPOCHIP_WANDB"])] if os.environ.get("TOPOCHIP_WANDB") else []
+# The secret name is baked into the image environment so the container sees the same
+# value as the launching machine (otherwise the function definitions differ and fail).
+WANDB_SECRET = os.environ.get("TOPOCHIP_WANDB", "")
+SECRETS = [modal.Secret.from_name(WANDB_SECRET)] if WANDB_SECRET else []
 vol = modal.Volume.from_name("topochip-runs", create_if_missing=True)
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .pip_install("torch==2.8.0", "torchvision==0.23.0", "numpy", "scipy", "pandas", "pillow",
                  "torch-fidelity==0.4.0", "wandb")
+    .env({"TOPOCHIP_WANDB": WANDB_SECRET})
     .add_local_file(DATA, "/data/topochip_cells.npz")
     .add_local_dir(REGRESSOR, "/regressor", ignore=["*.json"])
     .add_local_python_source("revisit")
