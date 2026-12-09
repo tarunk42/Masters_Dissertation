@@ -112,7 +112,7 @@ def bench_gen(gpus: str = "L4,A10,L40S,A100-40GB,H100", models: str = "dcgan,cga
         print(json.dumps(row), flush=True)
         if r["rc"]:
             print(r["log"])
-    out = HERE.parents[1] / "results" / "modal_bench_gen.json"
+    out = HERE.parents[1] / "results" / f"modal_bench_gen_{models.replace(',', '-')}.json"
     out.write_text(json.dumps(rows, indent=1))
     print("saved", out)
 
