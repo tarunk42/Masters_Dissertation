@@ -5,6 +5,8 @@ on both labels (standardised BacteriaA, BacteriaB):
 - DCGAN: unconditional.
 - cGAN:  labels embedded (2 -> 16) for G, two constant label channels for D.
 - cVAE:  convolutional conditional VAE, Bernoulli decoder.
+- cWGAN-GP (E5): cGAN generator; critic = cGAN discriminator without BatchNorm
+  (batch statistics break the per-sample gradient penalty), same label channels.
 """
 import copy
 
@@ -74,6 +76,27 @@ class Discriminator(nn.Module):
             *_down(ndf * 2, ndf * 4),    # 16
             *_down(ndf * 4, ndf * 8),    # 8
             *_down(ndf * 8, ndf * 8),    # 4
+            nn.Conv2d(ndf * 8, 1, 4, 1, 0),
+        )
+
+    def forward(self, x, y=None):
+        if self.cond:
+            x = torch.cat([x, _label_maps(x, y)], 1)
+        return self.net(x).view(-1)
+
+
+class Critic(nn.Module):
+    """WGAN critic: the cGAN discriminator with BatchNorm removed; outputs a raw score."""
+
+    def __init__(self, cond=True, ndf=64):
+        super().__init__()
+        self.cond = cond
+        self.net = nn.Sequential(
+            *_down(1 + (N_COND if cond else 0), ndf, bn=False),
+            *_down(ndf, ndf * 2, bn=False),
+            *_down(ndf * 2, ndf * 4, bn=False),
+            *_down(ndf * 4, ndf * 8, bn=False),
+            *_down(ndf * 8, ndf * 8, bn=False),
             nn.Conv2d(ndf * 8, 1, 4, 1, 0),
         )
 
