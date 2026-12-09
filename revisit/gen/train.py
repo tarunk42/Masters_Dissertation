@@ -1,4 +1,4 @@
-"""E4: baseline generators (dcgan | cgan | vae) on the 128x128 full-pattern dataset.
+"""E4/E5: generators (dcgan | cgan | vae | cwgan) on the 128x128 full-pattern dataset.
 
     python -m revisit.gen.train --model cgan --seed 0 --data cells.npz --regressor results/E3_regressor --out runs/cgan_s0
 
@@ -22,12 +22,14 @@ import torchvision.utils as vutils
 
 from ..patterns.data import Patterns
 from .evaluate import Suite, refresh_bn
-from .models import EMA, NZ, CVAE, Discriminator, Generator, init_weights
+from .models import EMA, NZ, CVAE, Critic, Discriminator, Generator, init_weights
 
 
 def parse():
     p = argparse.ArgumentParser()
-    p.add_argument("--model", choices=["dcgan", "cgan", "vae"], required=True)
+    p.add_argument("--model", choices=["dcgan", "cgan", "vae", "cwgan"], required=True)
+    p.add_argument("--n-critic", type=int, default=5, help="cwgan: critic updates per generator update")
+    p.add_argument("--gp", type=float, default=10.0, help="cwgan: gradient-penalty weight")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--data", required=True)
     p.add_argument("--regressor", default=None, help="folder with regressor_s*.pt (condition fidelity)")
@@ -83,7 +85,8 @@ def main():
     Z = (Y - mu) / sd                        # standardised condition
     N, steps = len(tr), len(tr) // a.bs
     cond = a.model != "dcgan"
-    lr = a.lr or (1e-3 if a.model == "vae" else 2e-4)
+    lr = a.lr or {"vae": 1e-3, "cwgan": 1e-4}.get(a.model, 2e-4)
+    betas = (0.0, 0.9) if a.model == "cwgan" else (0.5, 0.999)  # WGAN-GP defaults (Gulrajani et al., 2017)
 
     def batch(idx, phase=None):
         return P.render(idx, phase=phase, generator=gen) * 2 - 1
@@ -93,11 +96,12 @@ def main():
         opt = torch.optim.Adam(net.parameters(), lr=lr)
         nets, opts, ema = {"vae": net}, {"vae": opt}, None
     else:
-        G, D = Generator(cond).to(dev), Discriminator(cond).to(dev)
+        G = Generator(cond).to(dev)
+        D = (Critic(cond) if a.model == "cwgan" else Discriminator(cond)).to(dev)
         G.apply(init_weights)
         D.apply(init_weights)
-        oG = torch.optim.Adam(G.parameters(), lr=lr, betas=(0.5, 0.999))
-        oD = torch.optim.Adam(D.parameters(), lr=lr, betas=(0.5, 0.999))
+        oG = torch.optim.Adam(G.parameters(), lr=lr, betas=betas)
+        oD = torch.optim.Adam(D.parameters(), lr=lr, betas=betas)
         ema = EMA(G, a.ema)
         nets, opts = {"G": G, "D": D, "G_ema": ema.model}, {"G": oG, "D": oD}
 
@@ -227,6 +231,31 @@ def main():
                 loss.backward()
                 opt.step()
                 logs = {"loss": loss, "recon": rec, "kl": kl}
+            elif a.model == "cwgan":
+                # n_critic critic updates on fresh random batches, then one generator update
+                # on the current batch's labels. An epoch keeps the cGAN's number of generator steps.
+                for c in range(a.n_critic):
+                    if c:
+                        j = tr[torch.randint(N, (a.bs,), generator=gen).to(dev)]
+                        x, y = batch(j), Z[j]
+                    with torch.no_grad():
+                        fake = G(torch.randn(len(x), NZ, device=dev), y)
+                    eps = torch.rand(len(x), 1, 1, 1, device=dev)
+                    xh = (eps * x + (1 - eps) * fake).requires_grad_(True)
+                    ch = D(xh, y)
+                    grad, = torch.autograd.grad(ch.sum(), xh, create_graph=True)
+                    gp = ((grad.flatten(1).norm(dim=1) - 1) ** 2).mean()
+                    c_real, c_fake = D(x, y).mean(), D(fake, y).mean()
+                    loss_d = c_fake - c_real + a.gp * gp
+                    oD.zero_grad(set_to_none=True)
+                    loss_d.backward()
+                    oD.step()
+                loss_g = -D(G(torch.randn(len(x), NZ, device=dev), y), y).mean()
+                oG.zero_grad(set_to_none=True)
+                loss_g.backward()
+                oG.step()
+                ema.update(G)
+                logs = {"loss_d": loss_d, "loss_g": loss_g, "w_dist": c_real - c_fake, "gp": gp}
             else:
                 fake = G(torch.randn(len(x), NZ, device=dev), y)
                 d_real, d_fake = D(x, y), D(fake.detach(), y)
