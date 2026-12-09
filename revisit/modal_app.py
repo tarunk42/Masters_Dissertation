@@ -2,6 +2,12 @@
 
     modal run revisit/modal_app.py::bench --gpus T4,L4,A10      # time 5 regressor epochs per GPU
     modal run revisit/modal_app.py::regressor --gpu L4         # full regressor run, results saved locally
+    modal run revisit/modal_app.py::bench_gen --gpus L4,A10    # time E4 generators (5 epochs + 1 eval) per GPU
+    modal run --detach revisit/modal_app.py::train_gen --gpu A10 --models dcgan,cgan,vae --seeds 0,1,2
+
+E4 runs write to the Modal Volume "topochip-runs" (/vol/<group>/<model>_s<seed>) and
+resume from their last checkpoint. W&B logging needs a Modal secret named "wandb"
+holding WANDB_API_KEY; launch with TOPOCHIP_WANDB=1 to attach it.
 
 The dataset (unit cells, built by revisit/patterns/build.py) is read from a
 local path and baked into the image; it is not part of the repository.
@@ -18,13 +24,18 @@ HERE = pathlib.Path(__file__).resolve().parent
 # Only the local side needs the dataset path; inside the container the file is already at /data.
 if modal.is_local():
     DATA = os.environ.get("TOPOCHIP_CELLS", str(HERE.parents[1] / "data" / "topochip_cells.npz"))
+    REGRESSOR = str(HERE.parents[1] / "results" / "E3_regressor")
 else:
-    DATA = "/data/topochip_cells.npz"
+    DATA, REGRESSOR = "/data/topochip_cells.npz", "/regressor"
+SECRETS = [modal.Secret.from_name("wandb")] if os.environ.get("TOPOCHIP_WANDB") == "1" else []
+vol = modal.Volume.from_name("topochip-runs", create_if_missing=True)
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
-    .pip_install("torch==2.8.0", "numpy", "scipy", "pandas", "pillow")
+    .pip_install("torch==2.8.0", "torchvision==0.23.0", "numpy", "scipy", "pandas", "pillow",
+                 "torch-fidelity==0.4.0", "wandb")
     .add_local_file(DATA, "/data/topochip_cells.npz")
+    .add_local_dir(REGRESSOR, "/regressor", ignore=["*.json"])
     .add_local_python_source("revisit")
 )
 app = modal.App("topochip-revisit", image=image)
@@ -71,3 +82,62 @@ def regressor(gpu: str = "L4", seeds: str = "0,1,2", epochs: int = 60, out: str 
     for name, data in r["files"].items():
         (dest / name).write_bytes(data)
     print(f"rc {r['rc']} on {r['gpu']} in {r['wall_sec'] / 60:.1f} min -> {dest}")
+
+
+GEN = ["python", "-u", "-m", "revisit.gen.train", "--data", "/data/topochip_cells.npz", "--regressor", "/regressor"]
+
+
+@app.function(gpu="A10", timeout=1800)
+def bench_gen_one(model: str, epochs: int):
+    out = f"/tmp/bench_{model}"
+    p = subprocess.run([*GEN, "--model", model, "--bench", str(epochs), "--out", out, "--wandb", "off"],
+                       capture_output=True, text=True)
+    gpu = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True).stdout.strip()
+    res = json.load(open(f"{out}/bench.json")) if os.path.exists(f"{out}/bench.json") else None
+    log = "\n".join(l for l in (p.stdout + p.stderr).splitlines() if "warn" not in l.lower())
+    return {"rc": p.returncode, "gpu": gpu, "bench": res, "log": log[-3000:]}
+
+
+@app.local_entrypoint()
+def bench_gen(gpus: str = "L4,A10,L40S,A100-40GB,H100", models: str = "dcgan,cgan,vae", epochs: int = 5):
+    calls = {(g, m): bench_gen_one.with_options(gpu=g).spawn(m, epochs) for g in gpus.split(",") for m in models.split(",")}
+    rows = []
+    for (g, m), c in calls.items():
+        r = c.get()
+        row = {"gpu": g, "device": r["gpu"], "model": m, "rc": r["rc"], **(r["bench"] or {})}
+        rows.append(row)
+        print(json.dumps(row), flush=True)
+        if r["rc"]:
+            print(r["log"])
+    out = HERE.parents[1] / "results" / "modal_bench_gen.json"
+    out.write_text(json.dumps(rows, indent=1))
+    print("saved", out)
+
+
+@app.function(gpu="A10", timeout=24 * 3600, volumes={"/vol": vol}, secrets=SECRETS)
+def train_gen_one(model: str, seed: int, epochs: int, group: str, extra: list):
+    out = f"/vol/{group}/{model}_s{seed}"
+    if os.path.exists(f"{out}/done.json"):
+        return {"model": model, "seed": seed, "rc": 0, "skipped": True}
+    os.makedirs(out, exist_ok=True)
+    t0 = time.time()
+    log = open(f"{out}/stdout.log", "a")
+    p = subprocess.Popen([*GEN, "--model", model, "--seed", str(seed), "--epochs", str(epochs), "--group", group,
+                          "--out", out, *extra], stdout=log, stderr=subprocess.STDOUT)
+    while p.poll() is None:  # persist checkpoints regularly in case the container is lost
+        time.sleep(60)
+        if time.time() - t0 > 300:
+            vol.commit()
+            t0 = time.time()
+    vol.commit()
+    return {"model": model, "seed": seed, "rc": p.returncode}
+
+
+@app.local_entrypoint()
+def train_gen(gpu: str = "A10", models: str = "dcgan,cgan,vae", seeds: str = "0,1,2", epochs: int = 1000,
+              group: str = "E4-baseline128", extra: str = ""):
+    calls = [train_gen_one.with_options(gpu=gpu).spawn(m, int(s), epochs, group, extra.split())
+             for m in models.split(",") for s in seeds.split(",")]
+    print(f"launched {len(calls)} runs on {gpu}; outputs in volume topochip-runs:/{group}/", flush=True)
+    for c in calls:
+        print(json.dumps(c.get()), flush=True)
