@@ -5,9 +5,12 @@
     modal run revisit/modal_app.py::bench_gen --gpus L4,A10    # time E4 generators (5 epochs + 1 eval) per GPU
     modal run --detach revisit/modal_app.py::train_gen --gpu A10 --models dcgan,cgan,vae --seeds 0,1,2
 
+    modal run revisit/modal_app.py::reeval --group E4-baseline128   # re-evaluate saved checkpoints
+
 E4 runs write to the Modal Volume "topochip-runs" (/vol/<group>/<model>_s<seed>) and
-resume from their last checkpoint. W&B logging needs a Modal secret named "wandb"
-holding WANDB_API_KEY; launch with TOPOCHIP_WANDB=1 to attach it.
+resume from their last checkpoint. W&B logging needs a Modal secret holding
+WANDB_API_KEY; launch with TOPOCHIP_WANDB=<secret name> to attach it. Choose the
+Modal account with MODAL_PROFILE=<profile>.
 
 The dataset (unit cells, built by revisit/patterns/build.py) is read from a
 local path and baked into the image; it is not part of the repository.
@@ -27,7 +30,7 @@ if modal.is_local():
     REGRESSOR = str(HERE.parents[1] / "results" / "E3_regressor")
 else:
     DATA, REGRESSOR = "/data/topochip_cells.npz", "/regressor"
-SECRETS = [modal.Secret.from_name("wandb")] if os.environ.get("TOPOCHIP_WANDB") == "1" else []
+SECRETS = [modal.Secret.from_name(os.environ["TOPOCHIP_WANDB"])] if os.environ.get("TOPOCHIP_WANDB") else []
 vol = modal.Volume.from_name("topochip-runs", create_if_missing=True)
 
 image = (
@@ -141,3 +144,32 @@ def train_gen(gpu: str = "A10", models: str = "dcgan,cgan,vae", seeds: str = "0,
     print(f"launched {len(calls)} runs on {gpu}; outputs in volume topochip-runs:/{group}/", flush=True)
     for c in calls:
         print(json.dumps(c.get()), flush=True)
+
+
+@app.function(gpu="A10", timeout=3600, volumes={"/vol": vol})
+def reeval_one(group: str, run: str, epoch: int, extra: list):
+    model = run.split("_s")[0]
+    ck = f"/vol/{group}/{run}/gen_ep{epoch:04d}.pt"
+    out = f"/vol/{group}-reeval/{run}_ep{epoch:04d}"
+    os.makedirs(out, exist_ok=True)
+    p = subprocess.run([*GEN, "--model", model, "--out", out, "--wandb", "off", "--eval-only", ck, *extra],
+                       capture_output=True, text=True)
+    vol.commit()
+    log = "\n".join(l for l in (p.stdout + p.stderr).splitlines() if "warn" not in l.lower())
+    files = {f: open(os.path.join(out, f), "rb").read() for f in os.listdir(out) if f.endswith((".csv", ".json"))}
+    return {"run": run, "rc": p.returncode, "log": log[-2000:], "files": files}
+
+
+@app.local_entrypoint()
+def reeval(group: str = "E4-baseline128", runs: str = "dcgan_s0,dcgan_s1,dcgan_s2,cgan_s0,cgan_s1,cgan_s2,vae_s0,vae_s1,vae_s2",
+           epoch: int = 1000, gpu: str = "A10", extra: str = ""):
+    calls = [reeval_one.with_options(gpu=gpu).spawn(group, r, epoch, extra.split()) for r in runs.split(",")]
+    dest = HERE.parents[1] / "results" / f"{group}_reeval"
+    for c in calls:
+        r = c.get()
+        d = dest / f"{r['run']}_ep{epoch:04d}"
+        d.mkdir(parents=True, exist_ok=True)
+        for name, data in r["files"].items():
+            (d / name).write_bytes(data)
+        print(r["run"], "rc", r["rc"], r["log"].splitlines()[-1] if r["log"] else "", flush=True)
+    print("saved", dest)

@@ -11,6 +11,7 @@ import torch
 
 from ..baseline.metrics import Evaluator
 from ..patterns.regressor import Regressor
+from .checks import CoverageModel, DesignBank, beyond, coverage, r2
 
 
 @torch.no_grad()
@@ -53,42 +54,96 @@ class Fidelity:
 
 
 class Suite:
-    def __init__(self, real_x, real_y, device, n_eval, fidelity_dir=None, label_mu=None, label_sd=None):
-        """real_x: [-1,1] float [N,1,H,W] (fixed phase); real_y: standardised labels [N,2];
-        label_mu/sd convert standardised labels back to label units for the fidelity check."""
-        self.device, self.n = device, n_eval
-        self.label_mu, self.label_sd = label_mu, label_sd
-        u8 = ((real_x.clamp(-1, 1) + 1) * 127.5).round().to(torch.uint8).cpu()
-        self.fidkid = Evaluator(u8, device, n_eval)
-        self.real_y = real_y
-        self.real_cov = ((real_x + 1) / 2).mean((1, 2, 3)).cpu()
+    """All metrics for one set of generator weights.
+
+    train_x/test_x: real windows in [-1,1] (phase 0), one per design; train_y/test_y:
+    standardised labels; label_mu/sd convert them to label units; train_cls: scale class
+    per training design; rand_x: real windows of random training designs at random
+    phases, rand_design: which training design (row of train_x) each rand_x came from.
+    """
+
+    def __init__(self, train_x, train_y, test_x, test_y, train_cls, rand_x, rand_design, device, n_eval,
+                 fidelity_dir=None, label_mu=None, label_sd=None, n_heldout=2000):
+        self.device, self.n, self.n_ho = device, n_eval, n_heldout
+        self.mu, self.sd = label_mu, label_sd
+        u8 = lambda x: ((x.clamp(-1, 1) + 1) * 127.5).round().to(torch.uint8).cpu()
+        self.fidkid = Evaluator(u8(train_x), device, n_eval)
+        self.fidkid_test = Evaluator(u8(test_x), device, n_heldout)
+        self.train_y, self.test_y = train_y, test_y
+        self.real_cov = coverage(train_x).cpu()
         self.fid_net = Fidelity(fidelity_dir, device) if fidelity_dir else None
+        self.bank = DesignBank(train_x, train_cls)
+        self.cov_model = CoverageModel(coverage(train_x), self._units(train_y))
+        # coverage the real data associates with given labels: cov ~ 1 + A + B
+        X = torch.cat([torch.ones(len(train_y), 1, device=train_y.device), self._units(train_y)], 1).double()
+        self.cov_w = torch.linalg.lstsq(X, coverage(train_x).double()[:, None]).solution
+        # reference values on real data
+        ref = {"real_coverage_mean": float(self.real_cov.mean()), "real_coverage_sd": float(self.real_cov.std()),
+               "real_diversity_pixel_sd": float(rand_x[:500].std(0).mean())}
+        st, j = self.bank.stats(rand_x)
+        ref.update({f"real_{k}": v for k, v in st.items()})
+        ref["real_nn_correct_design"] = float((j == rand_design.to(j.device)).float().mean())
+        if self.fid_net is not None:
+            yt = self._units(test_y)
+            r_reg = r2(yt, self._predict(test_x))
+            r_cov = r2(yt, self.cov_model(coverage(test_x)))
+            b = beyond(r_reg, r_cov)
+            for k, name in enumerate("AB"):
+                ref[f"real_test_r2_{name}"] = float(r_reg[k])
+                ref[f"real_test_cov_r2_{name}"] = float(r_cov[k])
+                ref[f"real_test_beyond_cov_{name}"] = float(b[k])
+        self.reference = ref
+
+    def _units(self, y):
+        return y * self.sd + self.mu
+
+    @torch.no_grad()
+    def _predict(self, x):
+        return torch.cat([self.fid_net(x[i:i + 250]) for i in range(0, len(x), 250)])
+
+    def _fidelity(self, xs, ys, prefix=""):
+        """Condition fidelity in label units, plus the coverage-only comparison."""
+        m = {}
+        yt, pred = self._units(ys), self._predict(xs)
+        pc = self.cov_model(coverage(xs))
+        r_reg, r_cov = r2(yt, pred), r2(yt, pc)
+        b = beyond(r_reg, r_cov)
+        err = (pred - yt).abs().mean(0)
+        drawn = coverage(xs)
+        target = (torch.cat([torch.ones(len(yt), 1, device=yt.device), yt], 1).double() @ self.cov_w)[:, 0].float()
+        m[prefix + "cov_vs_target_corr"] = float(torch.corrcoef(torch.stack([drawn, target]))[0, 1])
+        m[prefix + "cov_vs_target_mae"] = float((drawn - target).abs().mean())
+        for k, name in enumerate("AB"):
+            m[f"{prefix}cond_mae_{name}"] = float(err[k])
+            m[f"{prefix}cond_r2_{name}"] = float(r_reg[k])
+            m[f"{prefix}cov_r2_{name}"] = float(r_cov[k])
+            m[f"{prefix}beyond_cov_{name}"] = float(b[k])
+        return m
 
     @torch.no_grad()
     def __call__(self, sample_fn, conditional):
-        """sample_fn(y) -> images in [-1,1]; y is drawn from the real label distribution."""
-        idx = torch.randint(len(self.real_y), (self.n,))
-        ys = self.real_y[idx].to(self.device)
-        xs = torch.cat([sample_fn(ys[i:i + 250]) for i in range(0, self.n, 250)])
+        """sample_fn(y) -> images in [-1,1] for standardised labels y."""
+        gen = lambda ys: torch.cat([sample_fn(ys[i:i + 250]) for i in range(0, len(ys), 250)])
+        ys = self.train_y[torch.randint(len(self.train_y), (self.n,))].to(self.device)
+        xs = gen(ys)
         it = iter(range(0, self.n, 250))
         m = self.fidkid(lambda k: xs[next(it):][:k], self.n)
-        cov = ((xs + 1) / 2).mean((1, 2, 3)).cpu()
-        m["coverage_mean"] = float(cov.mean())
-        m["coverage_sd"] = float(cov.std())
-        m["real_coverage_mean"] = float(self.real_cov.mean())
-        m["real_coverage_sd"] = float(self.real_cov.std())
-        m["diversity_pixel_sd"] = float(xs[:500].std(0).mean())  # 0 = all samples identical
-        # binarisation: real windows are binary apart from edge pixels
+        cov = coverage(xs).cpu()
+        m["coverage_mean"], m["coverage_sd"] = float(cov.mean()), float(cov.std())
+        m["diversity_pixel_sd"] = float(xs[:500].std(0).mean())
         m["frac_grey"] = float(((xs > -0.8) & (xs < 0.8)).float().mean())
+        m.update(self.bank.stats(xs)[0])
         if self.fid_net is not None:
-            pred = torch.cat([self.fid_net(xs[i:i + 250]) for i in range(0, self.n, 250)])
-            if conditional:
-                ys = ys * self.label_sd + self.label_mu  # label units, same as the regressor
-                err = (pred - ys).abs().mean(0)
-                m["cond_mae_A"], m["cond_mae_B"] = float(err[0]), float(err[1])
-                for k, name in enumerate("AB"):
-                    yt, yp = ys[:, k], pred[:, k]
-                    m[f"cond_r2_{name}"] = float(1 - ((yt - yp) ** 2).sum() / ((yt - yt.mean()) ** 2).sum())
+            pred = self._predict(xs)
             m["pred_A_mean"], m["pred_B_mean"] = float(pred[:, 0].mean()), float(pred[:, 1].mean())
             m["pred_A_sd"], m["pred_B_sd"] = float(pred[:, 0].std()), float(pred[:, 1].std())
+            if conditional:
+                m.update(self._fidelity(xs, ys))
+                # held-out conditions: labels of test designs
+                yh = self.test_y[torch.randint(len(self.test_y), (self.n_ho,))].to(self.device)
+                xh = gen(yh)
+                it = iter(range(0, self.n_ho, 250))
+                kk = self.fidkid_test(lambda k: xh[next(it):][:k], self.n_ho)
+                m["ho_kid"] = kk["kid"]
+                m.update(self._fidelity(xh, yh, "ho_"))
         return m
