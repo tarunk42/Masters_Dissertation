@@ -112,10 +112,10 @@ def main():
             nets[k].load_state_dict(ck["nets"][k])
         for k in opts:
             opts[k].load_state_dict(ck["opts"][k])
-        torch.set_rng_state(ck["rng_cpu"])
-        gen.set_state(ck["rng_gen"])
+        torch.set_rng_state(ck["rng_cpu"].cpu())
+        gen.set_state(ck["rng_gen"].cpu())
         if dev.type == "cuda":
-            torch.cuda.set_rng_state(ck["rng_cuda"])
+            torch.cuda.set_rng_state(ck["rng_cuda"].cpu())
         start = ck["epoch"] + 1
         print(f"resumed from epoch {ck['epoch']}", flush=True)
 
