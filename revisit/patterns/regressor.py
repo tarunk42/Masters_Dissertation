@@ -70,6 +70,7 @@ def main():
     p.add_argument("--epochs", type=int, default=60)
     p.add_argument("--bs", type=int, default=64)
     p.add_argument("--lr", type=float, default=2e-3)
+    p.add_argument("--artifact", default="", help="if set, upload the output folder to W&B under this name")
     a = p.parse_args()
     os.makedirs(a.out, exist_ok=True)
     dev = device()
@@ -93,6 +94,7 @@ def main():
         t0 = time.time()
         for ep in range(a.epochs):
             net.train()
+            ep_loss = 0.0
             perm = tr[torch.randperm(len(tr), generator=g).to(dev)]
             for i in range(len(tr) // a.bs):
                 idx = perm[i * a.bs:(i + 1) * a.bs]
@@ -101,6 +103,10 @@ def main():
                 loss.backward()
                 opt.step()
                 sched.step()
+                ep_loss += loss.item()
+            if (ep + 1) % 10 == 0 or ep == 0:
+                print(f"seed {seed} epoch {ep + 1}/{a.epochs} train mse {ep_loss / (len(tr) // a.bs):.3f} "
+                      f"({(time.time() - t0) / (ep + 1):.1f}s/epoch)", flush=True)
         net.eval()
         with torch.no_grad():
             pz = torch.cat([net(x_te[i:i + 256]) for i in range(0, len(te), 256)])
@@ -118,6 +124,15 @@ def main():
         torch.save({"state": net.state_dict(), "mu": mu.cpu(), "sd": sd.cpu()}, os.path.join(a.out, f"regressor_s{seed}.pt"))
         print(json.dumps(run), flush=True)
     json.dump(res, open(os.path.join(a.out, "results.json"), "w"), indent=1)
+    if a.artifact:
+        import wandb
+        run = wandb.init(project="topochip-revisit", job_type="regressor", name=a.artifact, config=vars(a))
+        run.summary.update({f"test_r2_{k}_s{r['seed']}": v for r in res["runs"]
+                            for k, v in zip("AB", r["phase0"]["r2"])})
+        art = wandb.Artifact(a.artifact, type="model")
+        art.add_dir(a.out)
+        run.log_artifact(art)
+        run.finish()
 
 
 if __name__ == "__main__":
