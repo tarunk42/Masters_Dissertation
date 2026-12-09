@@ -166,7 +166,7 @@ def main():
         if run:
             import wandb
             run.log({"epoch": ep, **{f"eval/{k}": v for k, v in m.items()},
-                     "samples": wandb.Image(grid)}, step=ep)
+                     "samples": wandb.Image(grid.mul(255).round().byte().permute(1, 2, 0).cpu().numpy())}, step=ep)
         print(f"[eval] epoch {ep}: FID {m['fid']:.2f}  KID {m['kid']:.4f}  ({m['eval_sec']:.0f}s)", flush=True)
         return m
 
